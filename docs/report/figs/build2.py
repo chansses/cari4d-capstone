@@ -65,7 +65,20 @@ cover, n2 = replace_para_by_text(cover, "GaussianAD: Gaussian", TITLE)
 assert (n1, n2) == (1, 2), (n1, n2)
 gi = cover.index("github.com/chae-lee-bot")
 a = cover.rfind("<w:p ", 0, gi); b = cover.index("</w:p>", gi) + 6
-cover = cover[:a] + '<w:p><w:pPr><w:jc w:val="left"/></w:pPr>' + run("(GitHub 저장소 주소 기입)", 20) + "</w:p>" + cover[b:]
+GITHUB_URL = os.environ.get("GITHUB_URL", "(GitHub 저장소 주소 기입)")
+cover = cover[:a] + '<w:p><w:pPr><w:jc w:val="left"/></w:pPr>' + run(GITHUB_URL, 20) + "</w:p>" + cover[b:]
+# 교과목명, 팀원(오찬세 1인), 멘토 없음
+cover, n3 = replace_para_by_text(cover, "로봇비전 캡스톤디자인", "캡스톤디자인")
+cover, n4 = replace_para_by_text(cover, "팀원: 이채경", "팀원: 오찬세(응용수학과)")
+def drop_rows(xml, keys):
+    n = 0
+    for k in keys:
+        for m in list(re.finditer(r"<w:tr[ >](?:(?!<w:tr[ >]).)*?</w:tr>", xml, re.S))[::-1]:
+            if k in ptext(m.group(0)):
+                xml = xml[:m.start()] + xml[m.end():]; n += 1
+    return xml, n
+cover, n5 = drop_rows(cover, ["이채경", "김민정", "멘토"])
+assert (n3, n4, n5) == (1, 1, 3), (n3, n4, n5)
 
 ABS = [
  "사람이 물체를 들고 옮기거나 밀고 앉는 장면을 영상에서 3차원으로, 그리고 시간에 따라 연속적으로 복원하는 기술은 AR/VR 콘텐츠 제작, 로봇의 모방 학습, 동작 분석 등 여러 분야의 기반이 된다. 하지만 단안 RGB 영상에는 깊이 정보가 없고 사람의 몸과 손이 물체를 자주 가리며, 처음 보는 물체는 형상조차 알 수 없다. 최근 제안된 CARI4D는 깊이 추정, 사람 자세 추정, 3D 물체 생성, 6D 물체 자세 추정 기반 모델을 결합하고 학습된 보정 네트워크 CoCoNet과 접촉 기반 최적화를 더해 이 문제를 카테고리에 상관없이 풀었다.",
