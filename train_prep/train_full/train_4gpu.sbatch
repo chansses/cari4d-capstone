@@ -1,0 +1,44 @@
+#!/bin/bash
+#SBATCH -J cari4d_train
+#SBATCH -p batch_ugrad
+#SBATCH --qos qos_chanse0727_2026_2
+#SBATCH --gres=gpu:4
+#SBATCH --nodes=1
+#SBATCH --cpus-per-task=24
+#SBATCH --mem=160G
+#SBATCH --time=6-00:00:00
+#SBATCH -o /ceph_data/chanse0727/slurm_logs/train_prep/train_full/logs/train_%j.out
+# Full training (paper 6.1 reproduction on the 56-seq BEHAVE subset), 4x3090, effective batch 16. Args: train_args.sh.
+# Resumable: trainer.py loads the newest step*.pth in save_dir/exp_name (model+optimizer+scheduler+step), ckpt every 200 steps.
+# Usage: SCHED_STEPS=125000 sbatch train_4gpu.sbatch   (normally via launch_train.sh)
+D=/ceph_data/chanse0727/slurm_logs/train_prep/train_full; source $D/train_args.sh
+TRAIN_ARGS="$TRAIN_ARGS exp_name=cari4d-behave56 save_dir=/data/chanse0727/cari4d_train"
+mkdir -p /data/chanse0727/cari4d_train
+nvidia-smi --query-gpu=timestamp,index,memory.used,utilization.gpu --format=csv -l 60 > $D/logs/train_gpu_${SLURM_JOB_ID}.csv &
+SMI=$!
+echo "host $(hostname) start $(date)  SCHED_STEPS=$SCHED_STEPS WARMUP=$WARMUP"
+echo "existing ckpts: $(ls /data/chanse0727/cari4d_train/cari4d-behave56/step*.pth 2>/dev/null | wc -l), newest: $(ls /data/chanse0727/cari4d_train/cari4d-behave56/step*.pth 2>/dev/null | tail -1)"
+singularity exec --nv \
+  --bind /ceph_data/chanse0727:/ceph_data/chanse0727 \
+  --bind /data/chanse0727:/data/chanse0727 \
+  --bind /ceph_data/chanse0727/repos/CARI4D:/mnt/user2/chanse0727/chanse/CARI4D \
+  --pwd /mnt/user2/chanse0727/chanse/CARI4D \
+  --env PYTHONPATH=/mnt/user2/chanse0727/chanse/CARI4D \
+  --env HF_HOME=/ceph_data/chanse0727/hf_cache \
+  --env TORCH_HOME=/ceph_data/chanse0727/torch_cache \
+  --env TORCH_EXTENSIONS_DIR=/ceph_data/chanse0727/torch_ext_cache/my \
+  --env WARP_CACHE_PATH=/ceph_data/chanse0727/warp_cache \
+  --env XDG_CACHE_HOME=/ceph_data/chanse0727/home_cache/.cache \
+  --env TORCH_CUDA_ARCH_LIST=8.6 \
+  --env HF_HUB_OFFLINE=1 \
+  --env PYTHONUNBUFFERED=1 \
+  --env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  --env TRAIN_ARGS="$TRAIN_ARGS" \
+  /ceph_data/chanse0727/cari4d.sif bash -c '
+    source /opt/conda/etc/profile.d/conda.sh; conda activate my
+    accelerate launch --multi_gpu --num_processes=4 --num_machines=1 --mixed_precision=no \
+      learning/training/trainer.py $TRAIN_ARGS' 2>&1 \
+  | grep -v -i -E "warn|InterCap template" | while IFS= read -r line; do echo "$(date +%s) $line"; done
+RC=${PIPESTATUS[0]}; kill $SMI
+echo "done rc=$RC $(date)  newest ckpt: $(ls /data/chanse0727/cari4d_train/cari4d-behave56/step*.pth 2>/dev/null | tail -1)"
+exit $RC

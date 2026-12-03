@@ -1,0 +1,624 @@
+diff --git a/behave_data/const.py b/behave_data/const.py
+index 704ffa0..526577b 100644
+--- a/behave_data/const.py
++++ b/behave_data/const.py
+@@ -83,7 +83,8 @@ def get_hy3d_mesh_file(video_prefix, meshes_root='/home/xianghuix/datasets/behav
+     return files[0]
+ 
+ EXCLUDE_OBJECTS = ['boxtiny', 'boxsmall', 'basketball', 'keyboard', 'toolbox', 'yogaball'] # some behave objects that are exlcuded
+-BEHAVE_ROOT = '/home/xianghuix/datasets/behave'
++BEHAVE_ROOT = '/mnt/user2/chanse0727/chanse/CARI4D/data/behave_gt_objects'
++
+ 
+ HODOME_VIEW_IDS = [19, 26, 27, 34 ]
+ def get_camera_K_hodome(seq_name, view_id):
+diff --git a/behave_data/utils.py b/behave_data/utils.py
+index 86ca6b3..498a557 100644
+--- a/behave_data/utils.py
++++ b/behave_data/utils.py
+@@ -231,6 +231,9 @@ def load_templates_all(dataset_path=None, orig=True, aligned=False):
+     import trimesh 
+     out = {}
+     for obj in list(_mesh_template.keys()) + list(_icap_template.keys()):
++        if obj in _icap_template and not osp.isfile(_icap_template[obj]):
++            print(f'Warning: InterCap template {_icap_template[obj]} not found, skipping {obj}')
++            continue
+         if orig:
+             temp = load_template_orig(obj, dataset_path)
+             temp_simp = load_template(obj, cent=False, dataset_path=dataset_path)
+@@ -250,11 +253,17 @@ def load_templates_all(dataset_path=None, orig=True, aligned=False):
+     # now also load IMHD and HODome templates 
+     for obj in _hodome_objs:
+         temp_file = get_hodome_template_path(obj)
++        if not osp.isfile(temp_file):
++            print(f'Warning: HODome template {temp_file} not found, skipping {obj}')
++            continue
+         temp = trimesh.load(temp_file, process=False)
+         temp.vertices = temp.vertices - np.mean(temp.vertices, 0)
+         out['hodome+' + obj] = temp
+     for obj in _imhd_objs:
+         temp_file = f'/home/xianghuix/datasets/IMHD2/hy3d-texgen-simp/{obj}/{obj}_simplified_transformed.obj'
++        if not osp.isfile(temp_file):
++            print(f'Warning: IMHD template {temp_file} not found, skipping {obj}')
++            continue
+         temp = trimesh.load(temp_file, process=False)
+         temp.vertices = temp.vertices - np.mean(temp.vertices, 0)
+         out['imhd+' + obj] = temp
+diff --git a/behave_data/video_reader.py b/behave_data/video_reader.py
+index 8f4f910..373da7d 100644
+--- a/behave_data/video_reader.py
++++ b/behave_data/video_reader.py
+@@ -46,7 +46,7 @@ class VideoController:
+             self.reader = None
+         # data buffer
+         self.cached_frame = None
+-        self.current_frame = 0
++        self.current_frame = -1  # no frame consumed from the iterator yet
+ 
+         if osp.isfile(self.time_file):
+             self.frame_times = np.array(json.load(open(self.time_file))[self.video_type], dtype=float) / 1e6
+diff --git a/learning/datasets/video_data.py b/learning/datasets/video_data.py
+index 280c736..0df1517 100644
+--- a/learning/datasets/video_data.py
++++ b/learning/datasets/video_data.py
+@@ -231,7 +231,8 @@ class VideoDataset(Dataset):
+ 
+         # For debug, pre-load object templates
+         from behave_data.utils import load_templates_all
+-        templates_all = load_templates_all('/home/xianghuix/datasets/behave', orig=False) if not cfg.wild_video else {} 
++        from behave_data.const import BEHAVE_ROOT
++        templates_all = load_templates_all(BEHAVE_ROOT, orig=False) if not cfg.wild_video else {}
+         templates_meta = {}
+         for k, mesh in templates_all.items():
+             to_origin, extents = trimesh.bounds.oriented_bounds(mesh)
+@@ -269,7 +270,9 @@ class VideoDataset(Dataset):
+             augm.DepthEllipseMissing(prob=0.5, H_ori=H_ori, W_ori=W_ori, max_num_ellipse=20, max_radius=30),
+         ])
+ 
+-        self.procigen_genders = joblib.load('splits/procigen-video-genders.pkl')
++        # only used for ProciGen ('Subxx') sequences; not shipped with the repo, so optional for BEHAVE-only training
++        pg_file = 'splits/procigen-video-genders.pkl'
++        self.procigen_genders = joblib.load(pg_file) if osp.isfile(pg_file) else {}
+ 
+ 
+     def __len__(self):
+diff --git a/learning/models/refine_tempnet.py b/learning/models/refine_tempnet.py
+index 9a40586..f69436b 100644
+--- a/learning/models/refine_tempnet.py
++++ b/learning/models/refine_tempnet.py
+@@ -5,6 +5,7 @@
+ # and any modifications thereto.  Any use, reproduction, disclosure or
+ # distribution of this software and related documentation without an express
+ # license agreement from NVIDIA CORPORATION is strictly prohibited.
++import torch.utils.checkpoint
+ from einops import rearrange, repeat
+ 
+ from .util import AlphaBlender
+@@ -240,7 +241,10 @@ class DINOTempRefineNet(nn.Module):
+         if self.cfg.mixed_spatial_temporal:
+             x = rearrange(ab_merge, '(b t) c h w -> b t c h w', t=t)
+             for i, module in enumerate(self.spatial_temp_list):
+-                x = module(x)
++                if self.cfg.get('grad_ckpt', False) and self.training:
++                    x = torch.utils.checkpoint.checkpoint(module, x, use_reentrant=False)
++                else:
++                    x = module(x)
+             x = rearrange(x, 'b t d h w -> (b t) (h w) d')
+         else:
+             bt, D, H, W = ab_merge.shape
+@@ -314,9 +318,17 @@ class DINOTempRefineNet(nn.Module):
+             # to avoid OOM
+             chunk_size = 96
+             tokens_all = []
++            use_ckpt = self.cfg.get('grad_ckpt', False) and self.training
+             for i in range(0, bt*2, chunk_size):
+-                out = encoderA.forward_features(xn[i:i+chunk_size])
+-                tokens_all.append(out['x_norm_patchtokens'])
++                if use_ckpt:
++                    # recompute this chunk's DINO activations in backward instead of storing them
++                    tok = torch.utils.checkpoint.checkpoint(
++                        lambda t: encoderA.forward_features(t)['x_norm_patchtokens'], xn[i:i+chunk_size],
++                        use_reentrant=False)
++                    tokens_all.append(tok)
++                else:
++                    out = encoderA.forward_features(xn[i:i+chunk_size])
++                    tokens_all.append(out['x_norm_patchtokens'])
+             tokens = torch.cat(tokens_all, 0)
+         H, D = int(np.sqrt(tokens.shape[1])), tokens.shape[-1]
+         a = tokens[:bt].permute(0, 2, 1).reshape(bt, D, H, H)
+diff --git a/learning/training/trainer.py b/learning/training/trainer.py
+index 2815b4d..dd7e670 100644
+--- a/learning/training/trainer.py
++++ b/learning/training/trainer.py
+@@ -49,7 +49,8 @@ class Trainer(object):
+         # --- 1. Initialize Accelerator ---
+         # `Accelerator` will automatically handle device placement, gradient scaling, etc.
+         ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)  # fix ddp problem
+-        accelerator = Accelerator(kwargs_handlers=[ddp_kwargs])
++        accelerator = Accelerator(kwargs_handlers=[ddp_kwargs],
++                                  gradient_accumulation_steps=cfg.get('grad_accum_steps', 1))
+ 
+         # --- 2. Create Model, Optimizer, and Loss Function ---
+         model = get_model(cfg)
+@@ -178,26 +179,29 @@ class Trainer(object):
+ 
+             for step, batch in enumerate(train_dataloader):
+                 # No need for .to(device), accelerate handles it!
+-                # Forward pass
+-                loss, loss_r, loss_t, loss_acc = self.forward_step(batch, cfg, model, vis=step%cfg.vis_every_n_steps==0)
+-                if not cfg.no_wandb and accelerator.is_main_process:
+-                    log_dict = {"loss_train": loss.item(), 'loss_train_r': loss_r.item(),
+-                                'loss_train_t': loss_t.item(), 'loss_train_acc': loss_acc.item(),
+-                                'lr': optimizer.param_groups[0]['lr']}
+-                    wandb.log(log_dict, step=train_state.step)
+-
+-                # Backward pass - accelerator handles the backward pass
+-                accelerator.backward(loss)
+-                optimizer.step()
+-                optimizer.zero_grad()
+-                scheduler.step()
++                # with grad_accum_steps > 1, optimizer/scheduler only really step (and grads only sync) every N micro-batches
++                with accelerator.accumulate(model):
++                    # Forward pass
++                    loss, loss_r, loss_t, loss_acc = self.forward_step(batch, cfg, model, vis=step%cfg.vis_every_n_steps==0)
++                    if not cfg.no_wandb and accelerator.is_main_process:
++                        log_dict = {"loss_train": loss.item(), 'loss_train_r': loss_r.item(),
++                                    'loss_train_t': loss_t.item(), 'loss_train_acc': loss_acc.item(),
++                                    'lr': optimizer.param_groups[0]['lr']}
++                        wandb.log(log_dict, step=train_state.step)
++
++                    # Backward pass - accelerator handles the backward pass (and loss scaling for accumulation)
++                    accelerator.backward(loss)
++                    optimizer.step()
++                    optimizer.zero_grad()
++                    scheduler.step()
+ 
+                 total_loss += loss.item()
+-                train_state.step += 1
+-
+-                # Print progress from the main process only
++                # Print progress from the main process only (step = dataloader micro-batch index)
+                 if accelerator.is_main_process and step % 20 == 0:
+-                    accelerator.print(f"Epoch [{epoch + 1}/{cfg.num_epochs}], Step [{step}], Loss: {loss.item():.4f}")
++                    accelerator.print(f"Epoch [{epoch + 1}/{cfg.num_epochs}], Step [{step}], opt step {train_state.step}, Loss: {loss.item():.4f}")
++                if not accelerator.sync_gradients:
++                    continue  # still accumulating: no optimizer step happened
++                train_state.step += 1
+ 
+                 if train_state.step % cfg.val_step_interval == 0:
+                     self.eval_model(cfg, model, train_state, val_dataloader)
+@@ -857,9 +861,9 @@ class Trainer(object):
+             pred_smpl_r = delta_pr_r @ nlf_poses
+         pred_smpl_pose = geom_utils.rotation_matrix_to_angle_axis(pred_smpl_r.reshape(-1, 3, 3)).reshape(-1, J * 3)
+         if 'hum_shape' in out_dict:
+-            betas = out_dict['hum_shape'] + batch['betas_nlf'].reshape(-1, 10)
++            betas = out_dict['hum_shape'] + batch['betas_nlf'][..., :10].reshape(-1, 10)
+         else:
+-            betas = batch['betas_nlf'].reshape(-1, 10) # use predicted NLF betas
++            betas = batch['betas_nlf'][..., :10].reshape(-1, 10) # use predicted NLF betas
+         return betas, pred_smpl_pose, pred_smpl_r, pred_smpl_t
+ 
+     @staticmethod
+diff --git a/learning/training/training_config.py b/learning/training/training_config.py
+index 7d80572..3423ce5 100644
+--- a/learning/training/training_config.py
++++ b/learning/training/training_config.py
+@@ -305,6 +305,8 @@ class TrainTemporalRefinerConfig:
+     embed_dim_spatial_temporal: int = 768 # feature dim for performing spatial temporal attention
+     mixed_spatial_temporal: bool = False # mix spatial temporal in one transformer layer
+     num_attn_layers: int = 1 # spatial attention layers
++    grad_accum_steps: int = 1 # gradient accumulation; effective batch = batch_size * num_gpus * grad_accum_steps. train_state.step counts optimizer steps
++    grad_ckpt: bool = False # activation checkpointing for trainable DINO xyzm encoder + spatial-temporal blocks (same gradients, less memory, slower); needed for 24GB GPUs
+     feat_dim_6dpose: int = 128 # object pose feature dimension
+     obj_pose_dim_input: int = 12 # object pose feature input dim
+     pred_head_attn: bool = True # use attention in prediction head
+@@ -443,6 +445,7 @@ class TrainTemporalRefinerConfig:
+     run_smooth: bool = False
+     smooth_smplt: bool = False
+     render_video: bool = False
++    viz_gt: bool = True # include the ground-truth overlay column in the comparison video (only meaningful when not wild_video)
+     cam_id: int = 1
+     refine_iters: int = 1
+     wild_video: bool = False
+diff --git a/lib_smpl/__init__.py b/lib_smpl/__init__.py
+index 957cbbc..fdb4bbf 100644
+--- a/lib_smpl/__init__.py
++++ b/lib_smpl/__init__.py
+@@ -12,10 +12,10 @@ from .smpl_module import SMPLLayer
+ import numpy as np
+ import torch
+ 
+-def get_smpl(gender, hands, model_root=SMPL_MODEL_ROOT):
++def get_smpl(gender, hands, model_root=SMPL_MODEL_ROOT, num_betas=10):
+     "simple wrapper to get SMPL model"
+     return SMPLLayer(model_root=model_root,
+-               gender=gender, hands=hands)
++               gender=gender, hands=hands, num_betas=num_betas)
+ 
+ 
+ def pose72to156(pose72):
+diff --git a/lib_smpl/io.py b/lib_smpl/io.py
+index 506e5c6..2bca627 100644
+--- a/lib_smpl/io.py
++++ b/lib_smpl/io.py
+@@ -44,7 +44,7 @@ def get_pose_mapping(blend_shape_type):
+     Returns:
+         A function that maps pose parameters to blend shape coefficients
+     """
+-    if blend_shape_type == 'lrotmin':
++    if blend_shape_type in ('lrotmin', b'lrotmin'):
+         return compute_local_rotation_offsets
+     else:
+         raise Exception('Unknown pose mapping: %s' % (str(blend_shape_type),))
+diff --git a/lib_smpl/smpl_module.py b/lib_smpl/smpl_module.py
+index 493bc53..ac893c8 100644
+--- a/lib_smpl/smpl_module.py
++++ b/lib_smpl/smpl_module.py
+@@ -69,7 +69,7 @@ class SMPLLayer(Module):
+             torch.Tensor(model_data['v_template'].r.copy()).unsqueeze(0))
+         self.register_buffer(
+             'th_J_regressor',
+-            torch.Tensor(np.array(model_data['J_regressor'].toarray())))
++            torch.Tensor(np.array(model_data['J_regressor'].toarray() if hasattr(model_data['J_regressor'], 'toarray') else model_data['J_regressor'])))
+         self.register_buffer('th_weights',
+                              torch.Tensor(model_data['weights'].r.copy()))
+         self.register_buffer('th_faces',
+diff --git a/prep/align_nlf2unidepth.py b/prep/align_nlf2unidepth.py
+index 6bcd5a7..8563fb1 100644
+--- a/prep/align_nlf2unidepth.py
++++ b/prep/align_nlf2unidepth.py
+@@ -252,8 +252,9 @@ if __name__ == '__main__':
+         for p in procs:
+             p.join()
+         
+-        # now collect the results 
++        # now collect the results
+         params_all = {name: [] for name in ['poses', 'betas', 'transls', 'center_pts', 'center_verts']}
++        kids_present = []  # only the kids that actually produced an output file - 'kids' metadata must match this, not the requested list
+         for enum_idx, kid in enumerate(kids):
+             outfile_kid = f'{args.outpath}/{video_prefix}_params_k{kid}.pkl'
+             if not osp.isfile(outfile_kid):
+@@ -265,11 +266,16 @@ if __name__ == '__main__':
+             params_all['transls'].append(params_k['transls'])
+             params_all['center_pts'].append(params_k['center_pts'])
+             params_all['center_verts'].append(params_k['center_verts'])
+-            
++            kids_present.append(kid)
++
++        assert kids_present == sorted(kids_present), f'kid collection order mismatch for {video_prefix}: {kids_present}'
++        if len(kids_present) != len(kids):
++            print(f'WARNING: {video_prefix} only has {kids_present} out of requested {kids} - some camera views failed alignment')
++
+         params_all = {name: np.stack(params_all[name], axis=1) for name in params_all.keys()}
+         params_all['frames']= params_k['frames']
+         params_all['gender'] = params_k['gender']
+-        params_all['kids'] = params_k['kids']
++        params_all['kids'] = kids_present
+         joblib.dump(params_all, outfile)
+         
+         print(f'aligned SMPLH params saved to {outfile}, all done')
+diff --git a/prep/prerender_behave.py b/prep/prerender_behave.py
+index c1b8317..91c5690 100644
+--- a/prep/prerender_behave.py
++++ b/prep/prerender_behave.py
+@@ -31,7 +31,7 @@ import kornia
+ sys.path.append(os.getcwd())
+ import json, torch, trimesh
+ from scipy.spatial.transform import Rotation as R
+-from behave_data.utils import load_template, load_template_orig, init_video_controllers, load_kinect_poses_back
++from behave_data.utils import load_template, load_template_orig, init_video_controllers, load_kinect_poses_back, get_intrinsics_unified
+ from tools.offscreen_renderer import ModelRendererOffscreen
+ import Utils
+ 
+@@ -48,44 +48,28 @@ class BehaveRenderer:
+         self.args = args
+         self.rend_size = args.rend_size # for the crop
+         if not args.wild_video:
+-            if args.data_source == 'behave':
+-                fx, fy = 979.7844, 979.840  # for original kinect coordinate system
+-                cx, cy = 1018.952, 779.486
+-            elif args.data_source == 'intercap':
+-                from behave_data.const import ICAP_CENTERs
+-                from behave_data.const import ICAP_FOCALs
+-                fx, fy = ICAP_FOCALs[0, 0], ICAP_FOCALs[0, 1]
+-                cx, cy = ICAP_CENTERs[0, 0], ICAP_CENTERs[0, 1]
+-            elif args.data_source == 'hodome':
+-                from behave_data.const import get_camera_K_hodome, HODOME_VIEW_IDS
+-                K = get_camera_K_hodome(osp.basename(self.args.video), HODOME_VIEW_IDS[1]) # simply take one KID
+-                fx, fy = K[0,0], K[1,1]
+-                cx, cy = K[0,2], K[1,2]
+-            elif args.data_source == 'imhd':
+-                from behave_data.const import IMHD_VIEW_IDS, get_IMHD_camera_K
+-                K = get_IMHD_camera_K(osp.basename(self.args.video), IMHD_VIEW_IDS[0]) # simply take one KID, to be consistent with NLF, and FP 
+-                fx, fy = K[0,0], K[1,1]
+-                cx, cy = K[0,2], K[1,2]
+-            elif args.data_source == 'procigen':
+-                K = np.array([[979.784, 0, 1018.952],
+-                          [0, 979.840, 779.486],
+-                          [0, 0, 1]])
+-                K[:2] /= 2. 
+-                fx, fy = K[0,0], K[1,1]
+-                cx, cy = K[0,2], K[1,2]
+-            else:
+-                raise ValueError(f'Invalid data source: {args.data_source}')
++            # cam_id is the actual per-run camera selection (e.g. cfg.cam_id); kid is a
++            # stale, always-1 default some callers still pass. Prefer cam_id so each
++            # camera gets its own real calibration instead of a single fixed one -
++            # previously this was hardcoded to kid=1's values regardless of which
++            # camera was actually being processed, causing position errors that grew
++            # with how far the subject moved from the (wrong) principal point.
++            kid = getattr(args, 'cam_id', None)
++            if kid is None:
++                kid = getattr(args, 'kid', 1)
++            seq_name = osp.splitext(osp.basename(self.args.video))[0]
++            self.K_full = get_intrinsics_unified(args.data_source, seq_name, kid, wild_video=False)
+         else:
+             pkl_file = self.args.video.replace('.mp4', '.pkl')
+             d = joblib.load(pkl_file)
+             fx, fy = d['fx'], d['fy']
+             cx, cy = d['cx'], d['cy']
+-        self.K_full = np.array([[fx, 0, cx],
+-                      [0, fy, cy],
+-                      [0, 0, 1.]])
++            self.K_full = np.array([[fx, 0, cx],
++                          [0, fy, cy],
++                          [0, 0, 1.]])
+         print('Using Camera K:', self.K_full)
+-        self.focal = np.array([fx, fy])
+-        self.principal_point = np.array([cx, cy])
++        self.focal = np.array([self.K_full[0, 0], self.K_full[1, 1]])
++        self.principal_point = np.array([self.K_full[0, 2], self.K_full[1, 2]])
+ 
+     @staticmethod
+     def perturb_pose(theta_range, trans_range, ob_in_cam):
+diff --git a/prep/render_fp_nlf.py b/prep/render_fp_nlf.py
+index e844052..79686ad 100644
+--- a/prep/render_fp_nlf.py
++++ b/prep/render_fp_nlf.py
+@@ -274,7 +274,7 @@ class BehaveFPNLFRenderer(BehaveRenderer):
+         for kid in kids:
+             betas_avg = np.mean(betas[:, kid], axis=0)[None].repeat(len(thetas), axis=0)
+             verts = smpl_model(torch.from_numpy(thetas[:, kid]).to(device),
+-                                   torch.from_numpy(betas_avg).to(device),
++                                   torch.from_numpy(betas_avg[..., :10]).to(device),
+                                    torch.from_numpy(smpl_trans[:, kid]).to(device)
+                                    )[0].cpu().numpy()
+             verts_all.append(verts)
+@@ -286,6 +286,7 @@ class BehaveFPNLFRenderer(BehaveRenderer):
+         return mesh_diameter, nlf_data, verts_all
+ 
+     def get_smpl_diameter(self, betas_avg, smpl_model, smpl_trans=None):
++        betas_avg = betas_avg[..., :10]
+         verts_tpose = smpl_model(torch.zeros(1, 156).cuda(),
+                                  torch.from_numpy(betas_avg[None]).cuda(),
+                                  torch.from_numpy(np.zeros((1, 3))).cuda()
+diff --git a/prep/run_hy3d_recon.py b/prep/run_hy3d_recon.py
+index 0663622..db9a8ab 100644
+--- a/prep/run_hy3d_recon.py
++++ b/prep/run_hy3d_recon.py
+@@ -148,8 +148,15 @@ def crop_rgba(rgb, mask, margin=0.2, crop_size=512):
+     return rgba_img
+ 
+ 
+-def run_hunyuan3d(rgba_img, outdir, glb_name, seed=600):
+-    """Run Hunyuan3D shape + texture generation."""
++def run_hunyuan3d(rgba_img, outdir, glb_name, seed=600, octree_resolution=None):
++    """Run Hunyuan3D shape + texture generation.
++
++    octree_resolution: voxel grid resolution for marching-cubes surface
++    extraction (pipeline default is 384, i.e. a 384^3 grid). Surface
++    extraction is single-threaded and its cost grows with the cube of this
++    value, so lowering it (e.g. 128) trades mesh detail for a much faster
++    run - useful while iterating/verifying, not for final results.
++    """
+     from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+     from hy3dgen.texgen import Hunyuan3DPaintPipeline
+     from hy3dgen.text2image import seed_everything
+@@ -162,7 +169,10 @@ def run_hunyuan3d(rgba_img, outdir, glb_name, seed=600):
+         model_path, subfolder='hunyuan3d-paint-v2-0-turbo'
+     )
+ 
+-    mesh = pipeline_shapegen(image=rgba_img)[0]
++    shapegen_kwargs = {}
++    if octree_resolution is not None:
++        shapegen_kwargs['octree_resolution'] = octree_resolution
++    mesh = pipeline_shapegen(image=rgba_img, **shapegen_kwargs)[0]
+     print('Shape generation done')
+     mesh = pipeline_texgen(mesh, image=rgba_img)
+     print('Texture generation done')
+diff --git a/prep/run_nlf_sepK.py b/prep/run_nlf_sepK.py
+index e833ae4..e6ee656 100644
+--- a/prep/run_nlf_sepK.py
++++ b/prep/run_nlf_sepK.py
+@@ -39,7 +39,7 @@ class ViewSpecificNLFRunner(BaseBehaveVideoData):
+         model = torch.jit.load(NLF_MODEL_PATH).cuda().eval() if model is None else model # works better for torch>=2.4
+         device = 'cuda'
+         gender = _sub_gender[self.video_prefix.split('_')[1]]
+-        fitter_smplh = BodyFitter(BodyModel('smplh', gender, model_root=SMPL_MODEL_ROOT).to('cuda')).to(device)
++        fitter_smplh = BodyFitter(BodyModel('smplh', gender, model_root=SMPL_MODEL_ROOT, num_betas=10).to('cuda')).to(device)
+         
+         if args.wild_video:
+             K_all = np.array([self.camera_K])
+diff --git a/run_horefine.py b/run_horefine.py
+index e40e1a9..35a1c03 100644
+--- a/run_horefine.py
++++ b/run_horefine.py
+@@ -126,9 +126,11 @@ class HORefineRunner(BehaveFPNLFRenderer):
+         print("Using center: ", center)
+         gt_to_perturb_pose[:3, 3] = center
+         verts_obj_base = verts_obj_base_t.detach().cpu().numpy() - center  # need to subtract center
+-        enum_idx, kid = 0, cfg.cam_id
+-        
++        enum_idx, kid = 0, cfg.cam_id  # enum_idx indexes the single-camera arrays built from kids=[cfg.cam_id] above (fp_poses, controllers, w2c_*)
++
+         nlf_data = joblib.load(f'{cfg.nlf_root}/{video_prefix}_params.pkl')
++        nlf_kid_idx = nlf_data['kids'].index(kid) if 'kids' in nlf_data else 0  # nlf_data stores ALL kids, so this needs a real lookup
++        print(f'NLF kid index for kid={kid}: {nlf_kid_idx} (nlf kids={nlf_data.get("kids")})')
+ 
+         # prepare dummy GT data
+         packed = {}
+@@ -144,7 +146,7 @@ class HORefineRunner(BehaveFPNLFRenderer):
+         # take the frames as the joint set
+         frames_packed = [x for x in frames_packed if x in nlf_data['frames']]
+         body_model = get_smpl(_sub_gender[video_prefix.split('_')[1]], hands=True).to(device)
+-        betas_avg = np.mean(packed['betas'].reshape((-1, 10)), 0)
++        betas_avg = np.mean(packed['betas'].reshape((-1, packed['betas'].shape[-1])), 0)
+         mesh_diameter = self.get_smpl_diameter(betas_avg, body_model)
+         clip_len = int(getattr(cfg, 'clip_len', 16))
+         start = getattr(args, 'start', 0)
+@@ -186,16 +188,16 @@ class HORefineRunner(BehaveFPNLFRenderer):
+             # NLF-based SMPL fields: nlf_rotmat, nlf_transl, betas_gt, joints_nlf
+             nlf_inds = np.array([nlf_data['frames'].index(x.split('/')[-1]) for x in frames_packed[start:end]])
+ 
+-            poses_nlf_init = nlf_data['poses'][nlf_inds, enum_idx].astype(np.float32)  # (T, 72)
+-            trans_nlf_init = nlf_data['transls'][nlf_inds, enum_idx].astype(np.float32)  # (T, 3)
+-            betas = nlf_data['betas'][:, enum_idx].copy()  # TODO: replace with GT DATA!
++            poses_nlf_init = nlf_data['poses'][nlf_inds, nlf_kid_idx].astype(np.float32)  # (T, 72)
++            trans_nlf_init = nlf_data['transls'][nlf_inds, nlf_kid_idx].astype(np.float32)  # (T, 3)
++            betas = nlf_data['betas'][:, nlf_kid_idx].copy()  # TODO: replace with GT DATA!
+             betas_avg = np.mean(betas, axis=0)[None].repeat(len(poses_nlf_init), axis=0)
+ 
+             # GT params
+             poses_full = packed['poses'][start:end].astype(np.float32)
+             betas_gt = packed['betas'][start:end].astype(np.float32)
+             verts_nlf_render_init = body_model(torch.from_numpy(poses_nlf_init).to(device),  # match
+-                                               torch.from_numpy(betas_gt).to(device),  # match
++                                               torch.from_numpy(betas_gt[..., :10]).to(device),  # match
+                                                torch.from_numpy(trans_nlf_init).to(device))[0].cpu().numpy()
+ 
+             # joints from landmarks
+@@ -419,7 +421,7 @@ class HORefineRunner(BehaveFPNLFRenderer):
+                 # still use the old NLF translation
+ 
+                 verts_nlf_render = body_model(pred_smpl_pose,  # match
+-                                              torch.from_numpy(betas_gt).to(device),  # match
++                                              torch.from_numpy(betas_gt[..., :10]).to(device),  # match
+                                               torch.from_numpy(trans_nlf_init).float().to(device)
+                                               )[0].cpu().numpy()
+                 prep['nlf_transl'] = torch.from_numpy(trans_nlf_init).float().to(device)[None].to(device).float()  # matches
+@@ -454,7 +456,7 @@ class HORefineRunner(BehaveFPNLFRenderer):
+                                         R_pred.permute(0, 2, 1)) + t_pred[:, None]
+ 
+             verts_pr = body_model(pred_smpl_pose.to(device),
+-                                          batch['betas_gt'].reshape(-1, 10).to(device),
++                                          batch['betas_gt'][..., :10].reshape(-1, 10).to(device),
+                                           pred_smpl_t.to(device))[0]
+ 
+             verts_comb_pr = torch.cat([verts_pr, obj_verts_pr], dim=1)  # (T, N_total, 3)
+@@ -481,10 +483,10 @@ class HORefineRunner(BehaveFPNLFRenderer):
+ 
+             data_pr['smpl_pose'].append(pred_smpl_pose)  # (BT, 156)
+             data_pr['smpl_t'].append(pred_smpl_t)
+-            data_pr['betas'].append(batch['betas_gt'].reshape(-1, 10))
++            data_pr['betas'].append(batch['betas_gt'][..., :10].reshape(-1, 10))
+             data_gt['smpl_pose'].append(batch['smpl_poses_gt'].reshape(-1, 156))
+             data_gt['smpl_t'].append(batch['smpl_transl_gt'].reshape(-1, 3))
+-            data_gt['betas'].append(batch['betas_gt'].reshape(-1, 10))
++            data_gt['betas'].append(batch['betas_gt'][..., :10].reshape(-1, 10))
+             data_pr['verts'].append(verts_pr)
+             data_in['verts'].append(torch.from_numpy(verts_in).to(device).float())
+ 
+@@ -505,12 +507,12 @@ class HORefineRunner(BehaveFPNLFRenderer):
+             # Input data
+             data_in['smpl_pose'].append(torch.from_numpy(poses_nlf_init).to(device).float().reshape(-1, 156))
+             data_in['smpl_t'].append(torch.from_numpy(trans_nlf_init).to(device).float().reshape(-1, 3))
+-            data_in['betas'].append(torch.from_numpy(betas_avg).to(device).float().reshape(-1, 10))
++            data_in['betas'].append(torch.from_numpy(betas_avg[..., :10]).to(device).float().reshape(-1, 10))
+             # Prepare GT SMPL and object for visualization
+             if not cfg.wild_video:
+                 smpl_t_world = packed['trans'][start:end].astype(np.float32)
+                 vs_gt_world = body_model(torch.from_numpy(poses_full).to(device),
+-                                         batch['betas_gt'].reshape(-1, 10).to(device),
++                                         batch['betas_gt'][..., :10].reshape(-1, 10).to(device),
+                                          torch.from_numpy(smpl_t_world).to(device))[0]
+                 data_gt['verts'].append(vs_gt_world)
+ 
+@@ -537,7 +539,7 @@ class HORefineRunner(BehaveFPNLFRenderer):
+                     pr_comb = self.comb_front_side(color, rend_pr[j], rend_pr_side[j])
+                     rgb_comb = self.comb_front_side(color, color, color)
+                     combs = [rgb_comb, in_comb, pr_comb]
+-                    if not cfg.wild_video:
++                    if not cfg.wild_video and getattr(cfg, 'viz_gt', True):
+                         gt_comb = self.comb_front_side(color, rend_gt[j], rend_gt_side[j])
+                         combs.append(gt_comb)
+                     comb = np.concatenate(combs, axis=1)
+diff --git a/splits/selected-views-62seqs.json b/splits/selected-views-62seqs.json
+index 57ddff6..215f4ef 100644
+--- a/splits/selected-views-62seqs.json
++++ b/splits/selected-views-62seqs.json
+@@ -67,7 +67,7 @@
+         "Date03_Sub03_backpack_back",
+         "Date03_Sub03_backpack_hand",
+         "Date03_Sub03_backpack_hug",
+-	"Date03_Sub03_boxmedium",
++	    "Date03_Sub03_boxmedium",
+         "Date03_Sub03_chairblack_hand",
+         "Date03_Sub03_chairblack_lift",
+         "Date03_Sub03_chairwood_hand",
+diff --git a/splits/selected-views-sub03.json b/splits/selected-views-sub03.json
+index 862f02b..a9d676c 100644
+--- a/splits/selected-views-sub03.json
++++ b/splits/selected-views-sub03.json
+@@ -29,7 +29,7 @@
+         "Date03_Sub03_backpack_back",
+         "Date03_Sub03_backpack_hand",
+         "Date03_Sub03_backpack_hug",
+-	"Date03_Sub03_boxmedium",
++	    "Date03_Sub03_boxmedium",
+         "Date03_Sub03_chairblack_hand",
+         "Date03_Sub03_chairblack_lift",
+         "Date03_Sub03_chairwood_hand",
+diff --git a/tools/estimate_scale.py b/tools/estimate_scale.py
+index 2f4347c..6541f2c 100644
+--- a/tools/estimate_scale.py
++++ b/tools/estimate_scale.py
+@@ -119,13 +119,22 @@ def estimate_metric_scale(scorer, refiner, glctx, outdir, hy_file, color, depth,
+                 torch.set_default_tensor_type('torch.FloatTensor') # avoid loading error
+                 mesh_hy_orig: Meshes = load_objs_as_meshes([hy_file], device='cpu')[0]
+                 tex: TexturesUV = mesh_hy_orig.textures
+-                save_obj(mesh_out, mesh_hy_orig.verts_packed()*best_scale,
+-                        mesh_hy_orig.faces_packed(),
+-                        normals=mesh_hy_orig.verts_normals_packed(),
+-                        faces_normals_idx=mesh_hy_orig.faces_normals_packed(),
++                save_obj_kwargs = dict(
++                    normals=mesh_hy_orig.verts_normals_packed(),
++                    faces_normals_idx=mesh_hy_orig.faces_normals_packed(),
++                )
++                if tex is not None:
++                    save_obj_kwargs.update(
+                         verts_uvs=tex.verts_uvs_padded()[0],
+                         faces_uvs=tex.faces_uvs_padded()[0],
+-                        texture_map=tex.maps_padded()[0])
++                        texture_map=tex.maps_padded()[0],
++                    )
++                else:
++                    print(f'WARNING: {hy_file} has no texture (mesh_hy_orig.textures is None) - '
++                          f'saving geometry only, without UV/texture map')
++                save_obj(mesh_out, mesh_hy_orig.verts_packed()*best_scale,
++                        mesh_hy_orig.faces_packed(),
++                        **save_obj_kwargs)
+                 print(mesh_out, 'saved with scale', best_scale)
+                 break
+         else:
+diff --git a/tools/eval_normalize.py b/tools/eval_normalize.py
+index e0092c1..eddafb6 100644
+--- a/tools/eval_normalize.py
++++ b/tools/eval_normalize.py
+@@ -133,7 +133,7 @@ class NormalizedEvaluator(ModelEvaluator):
+         obj_pts_gt = torch.from_numpy(obj_template.sample(N)).float().cuda()[None].expand(L, -1, -1)
+         if cfg.use_hy3d:
+             # load from hy3d mesh
+-            file_hy3d = get_hy3d_mesh_file(seq_name, meshes_root='data/cari4d-demo/meshes')
++            file_hy3d = get_hy3d_mesh_file(seq_name, meshes_root=getattr(cfg, 'hy3d_meshes_root', 'data/cari4d-demo/meshes'))
+             obj_temp_pr = trimesh.load(file_hy3d, process=False)
+             obj_pts_pr = torch.from_numpy(obj_temp_pr.sample(N)).float().cuda()[None].expand(L, -1, -1)
+             print("Using hy3d mesh from ", file_hy3d)
+@@ -324,7 +324,7 @@ class NormalizedEvaluator(ModelEvaluator):
+                 continue
+             print(f'Evaluating {pth_file}...')
+             count += 1
+-            pth_data = torch.load(pth_file, map_location='cuda')
++            pth_data = torch.load(pth_file, map_location='cuda', weights_only=False)
+             data_pr = pth_data['pr']
+             if cfg.eval_input:
+                 data_pr = pth_data['data_in'] # evaluate input

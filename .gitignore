@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pth
+*.pt
+*.pkl
+*.h5
+*.npz
+*.mp4
+*.tar
+*.zip
+logs/

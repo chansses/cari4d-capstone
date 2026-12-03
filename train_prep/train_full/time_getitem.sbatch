@@ -1,0 +1,33 @@
+#!/bin/bash
+#SBATCH -J time_getitem
+#SBATCH -p batch_ugrad
+#SBATCH --qos qos_chanse0727_2026_2
+#SBATCH --gres=gpu:0
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=64G
+#SBATCH --time=01:00:00
+#SBATCH -o /ceph_data/chanse0727/slurm_logs/train_prep/train_full/logs/time_getitem_%j.out
+# Builds the training VideoDataset with the exact training args (train_args.sh) and checks all split seqs are in + readable.
+D=/ceph_data/chanse0727/slurm_logs/train_prep/train_full; source $D/train_args.sh
+echo "host $(hostname) start $(date)"
+singularity exec --nv \
+  --bind /ceph_data/chanse0727:/ceph_data/chanse0727 \
+  --bind /data/chanse0727:/data/chanse0727 \
+  --bind /ceph_data/chanse0727/repos/CARI4D:/mnt/user2/chanse0727/chanse/CARI4D \
+  --pwd /mnt/user2/chanse0727/chanse/CARI4D \
+  --env PYTHONPATH=/mnt/user2/chanse0727/chanse/CARI4D \
+  --env HF_HOME=/ceph_data/chanse0727/hf_cache \
+  --env TORCH_HOME=/ceph_data/chanse0727/torch_cache \
+  --env TORCH_EXTENSIONS_DIR=/ceph_data/chanse0727/torch_ext_cache/my \
+  --env WARP_CACHE_PATH=/ceph_data/chanse0727/warp_cache \
+  --env XDG_CACHE_HOME=/ceph_data/chanse0727/home_cache/.cache \
+  --env TORCH_CUDA_ARCH_LIST=8.6 \
+  --env HF_HUB_OFFLINE=1 \
+  --env PYTHONUNBUFFERED=1 \
+  --env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  --env TRAIN_ARGS="$TRAIN_ARGS" \
+  /ceph_data/chanse0727/cari4d.sif bash -c '
+    source /opt/conda/etc/profile.d/conda.sh; conda activate my
+    python /ceph_data/chanse0727/slurm_logs/train_prep/train_full/time_getitem.py $TRAIN_ARGS 2>&1 | grep -v -i -E "warn|InterCap template|it/s\]|s/it\]"
+    exit ${PIPESTATUS[0]}'
+RC=$?; echo "done rc=$RC $(date)"; exit $RC

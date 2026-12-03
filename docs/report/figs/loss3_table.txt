@@ -1,0 +1,4 @@
+run | 1k | 5k | 10k | 20k | 31k (median of per-step median tot, +-200 step)
+Baseline (original FP) | 0.857 | 0.565 | 0.397 | 0.231 | 0.155
+Exp.1  Track1+2 data | 0.965 | 0.640 | 0.449 | 0.267 | 0.180
+Exp.2  temporal/contact loss terms | 0.883 | 0.537 | 0.388 | 0.240 | 0.168
